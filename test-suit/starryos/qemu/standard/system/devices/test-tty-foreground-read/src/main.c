@@ -5,6 +5,7 @@
  * uses the reader's group at the time of the read. A member of the session
  * reads its controlling terminal while in the foreground group, is refused
  * while in a group of its own, and reads the same pending line once back.
+ * Check signal delivery, TOSTOP and resuming a stopped job as well.
  * It then keeps reading and polling the terminal from two threads while two
  * other threads move the process between the two groups; the terminal must
  * keep answering and still deliver a line typed afterwards.
@@ -145,6 +146,20 @@ static void background_io(int tty)
     CHECK_RET(sigpending(&pending), 0, "inspect pending signals");
     CHECK(!sigismember(&pending, SIGTTIN) && !sigismember(&pending, SIGTTOU),
           "blocked operations did not queue a signal");
+    /* A second member inherits the mask and observes both group signals. */
+    int done[2];
+    if (pipe(done) != 0) {
+        CHECK(0, "create a completion pipe");
+        return;
+    }
+    pid_t peer = fork();
+    if (peer == 0) {
+        close(done[1]);
+        char c;
+        _exit(read(done[0], &c, 1) != 0 || sigpending(&pending) != 0 ||
+              !sigismember(&pending, SIGTTIN) || !sigismember(&pending, SIGTTOU));
+    }
+    close(done[0]);
     CHECK_RET(sigprocmask(SIG_UNBLOCK, &mask, NULL), 0, "unblock job control signals");
 
     struct pollfd pfd = {.fd = tty, .events = POLLIN | POLLOUT};
@@ -156,6 +171,10 @@ static void background_io(int tty)
     iov.iov_len = 1;
     CHECK_ERR(syscall(SYS_writev, tty, &iov, 1), EINTR, "a caught signal interrupts writev");
     CHECK_RET(caught, SIGTTOU, "writev delivers SIGTTOU");
+    close(done[1]);
+    int status;
+    CHECK(peer > 0 && waitpid(peer, &status, 0) == peer && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "both signals reached the other group member");
     signal(SIGTTIN, SIG_IGN);
     signal(SIGTTOU, SIG_IGN);
 }
@@ -168,6 +187,19 @@ static void member_reads_terminal(void)
     CHECK(tty >= 0, "the member opens its controlling terminal");
     CHECK_RET(tcgetpgrp(tty), foreground_pgid, "the member starts in the foreground group");
 
+    struct termios term;
+    CHECK_RET(tcgetattr(tty, &term), 0, "get initial settings");
+    term.c_lflag &= ~(ECHO | TOSTOP);
+    CHECK_RET(tcsetattr(tty, TCSANOW, &term), 0, "disable TOSTOP and echo");
+    CHECK_RET(setpgid(0, 0), 0, "enter the background with TOSTOP off");
+    signal(SIGTTOU, SIG_DFL);
+    CHECK_RET(write(tty, "d", 1), 1, "background write succeeds with TOSTOP off");
+    signal(SIGTTOU, SIG_IGN);
+    CHECK_RET(setpgid(0, foreground_pgid), 0, "return to configure TOSTOP");
+    term.c_lflag |= TOSTOP;
+    CHECK_RET(tcsetattr(tty, TCSANOW, &term), 0, "enable TOSTOP");
+    CHECK_RET(tcgetattr(tty, &term), 0, "read back settings");
+    CHECK(term.c_lflag & TOSTOP, "TOSTOP is set");
     type_line("a\n");
     read_line(tty, "a\n", "the foreground group reads the line");
 
@@ -200,7 +232,88 @@ static void member_reads_terminal(void)
     CHECK_RET(getpgrp(), foreground_pgid, "the member ends in the foreground group");
     type_line("c\n");
     read_line(tty, "c\n", "the terminal still delivers a line after the moves");
+    CHECK(setsid() > 0, "detach from the controlling terminal");
+    type_line("z\n");
+    char buf[2] = {0};
+    CHECK_RET(read(tty, buf, sizeof(buf)), 2, "read a non-controlling tty");
+    CHECK(memcmp(buf, "z\n", 2) == 0, "detached reader got the line");
+    CHECK_RET(write(tty, "z", 1), 1, "write a non-controlling tty");
     close(tty);
+}
+
+static void expect_output(const char *expected)
+{
+    char buf[16] = {0};
+    struct pollfd pfd = {.fd = master, .events = POLLIN};
+    if (*expected) {
+        CHECK_RET(poll(&pfd, 1, 3000), 1, "master receives output");
+        CHECK_RET(read(master, buf, sizeof(buf)), strlen(expected), "exact output length");
+        CHECK(memcmp(buf, expected, strlen(expected)) == 0, "only allowed bytes reached master");
+    }
+    CHECK_RET(poll(&pfd, 1, 0), 0, "no extra output on master");
+}
+
+/* The session leader's parent lives outside the session. */
+static void orphan_io(int tty)
+{
+    char c;
+    struct sigaction action = {.sa_handler = record_signal};
+    sigemptyset(&action.sa_mask);
+    CHECK_RET(sigaction(SIGTTIN, &action, NULL), 0, "watch orphan reads");
+    CHECK_RET(sigaction(SIGTTOU, &action, NULL), 0, "watch orphan writes");
+    caught = 0;
+    CHECK_ERR(read(tty, &c, 1), EIO, "orphan read fails");
+    CHECK_ERR(write(tty, "x", 1), EIO, "orphan write fails with TOSTOP");
+    CHECK_RET(caught, 0, "orphan group received no stop signals");
+    signal(SIGTTOU, SIG_IGN);
+    CHECK_RET(write(tty, "o", 1), 1, "ignored SIGTTOU takes priority over orphan check");
+    expect_output("o");
+}
+
+static void stop_and_resume(int tty, int signo)
+{
+    if (signo == SIGTTIN)
+        type_line("r\n");
+    fflush(stdout);
+    int failed_before = __fail;
+    pid_t job = fork();
+    if (job < 0) {
+        CHECK(0, "fork a background job");
+        return;
+    }
+    if (job == 0) {
+        signal(signo, SIG_DFL);
+        CHECK_RET(setpgid(0, 0), 0, "start a background group");
+        if (signo == SIGTTIN) {
+            char buf[2] = {0};
+            CHECK_RET(syscall(SYS_read, tty, buf, sizeof(buf)), 2, "resume the original read");
+            CHECK(memcmp(buf, "r\n", 2) == 0, "resume with the original input");
+        } else {
+            CHECK_RET(syscall(SYS_write, tty, "w", 1), 1, "resume the original write");
+        }
+        fflush(stdout);
+        _exit(__fail > failed_before);
+    }
+
+    int status = 0;
+    CHECK_RET(waitpid(job, &status, WUNTRACED), job, "wait for a job stop");
+    CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == signo, "job stopped for the expected signal");
+    if (!WIFSTOPPED(status))
+        return;
+    expect_output("");
+    CHECK_RET(tcsetpgrp(tty, job), 0, "give the terminal to the stopped job");
+    if (signo == SIGTTIN)
+        orphan_io(tty);
+    CHECK_RET(kill(job, SIGCONT), 0, "resume the foreground job");
+    CHECK_RET(waitpid(job, &status, WUNTRACED), job, "wait for the resumed job");
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "job completed the interrupted call");
+    if (WIFSTOPPED(status)) {
+        kill(job, SIGKILL);
+        waitpid(job, NULL, 0);
+    }
+    CHECK_RET(tcsetpgrp(tty, foreground_pgid), 0, "reclaim the terminal");
+    if (signo == SIGTTOU)
+        expect_output("w");
 }
 
 static void session_with_terminal(void)
@@ -210,12 +323,8 @@ static void session_with_terminal(void)
     CHECK(tty >= 0, "open the slave");
     CHECK_RET(ioctl(tty, TIOCSCTTY, 0), 0, "make it the controlling terminal");
     foreground_pgid = getpgrp();
-    struct termios term;
-    CHECK_RET(tcgetattr(tty, &term), 0, "read terminal settings");
-    term.c_lflag &= ~ECHO;
-    term.c_lflag |= TOSTOP;
-    CHECK_RET(tcsetattr(tty, TCSANOW, &term), 0, "enable TOSTOP and disable echo");
-
+    CHECK_RET(fcntl(master, F_SETFL, O_NONBLOCK), 0, "use nonblocking output checks");
+    CHECK_RET(fcntl(tty, F_SETFL, O_NONBLOCK), 0, "avoid waiting on missing input");
     fflush(stdout);
     int failed_before = __fail;
     pid_t member = fork();
@@ -231,6 +340,11 @@ static void session_with_terminal(void)
     int status = 0;
     CHECK_RET(waitpid(member, &status, 0), member, "the member runs to the end");
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "the member's checks all passed");
+    expect_output("dibz");
+    signal(SIGTTOU, SIG_IGN);
+    stop_and_resume(tty, SIGTTIN);
+    stop_and_resume(tty, SIGTTOU);
+    close(tty);
 }
 
 int main(void)
