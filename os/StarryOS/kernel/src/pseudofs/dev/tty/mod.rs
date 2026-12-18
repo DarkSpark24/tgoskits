@@ -182,6 +182,44 @@ impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
         }
     }
 
+    fn check_job_control(&self, signo: Signo) -> VfsResult<()> {
+        let Some(foreground) = self.terminal.job_control.foreground() else {
+            return Ok(());
+        };
+        // Process::group may sleep. The foreground lock is released above.
+        let current = current_user_task();
+        let thread = current.as_thread();
+        let group = thread.proc_data.proc.group();
+        if Arc::ptr_eq(&foreground, &group) {
+            return Ok(());
+        }
+        let Some(binding) = thread.proc_data.controlling_terminal() else {
+            return Ok(());
+        };
+        if !binding
+            .downcast_ref::<BoundTty<R, W>>()
+            .is_some_and(|bound| core::ptr::eq(bound.tty.as_ref(), self))
+        {
+            return Ok(());
+        }
+
+        let signals = thread.signal();
+        if signals.blocked().has(signo)
+            || signals.process().actions().lock_irqsave()[signo].is_ignore(signo)
+        {
+            return if signo == Signo::SIGTTIN {
+                Err(VfsError::Io)
+            } else {
+                Ok(())
+            };
+        }
+        if group.is_orphaned() {
+            return Err(VfsError::Io);
+        }
+        send_signal_to_process_group_ref(&group, Some(SignalInfo::new_kernel(signo)))?;
+        Err(VfsError::Interrupted)
+    }
+
     fn bind_current_to_at(&self, location: Location) -> StarryResult<()> {
         self.this.upgrade().unwrap().bind_to_at(
             &current_user_task().as_thread().proc_data.proc,
@@ -249,11 +287,10 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     }
 
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
-        if self.is_ptm || self.terminal.job_control.current_in_foreground() {
-            self.ldisc.lock().read(buf).map_err(VfsError::from)
-        } else {
-            Err(VfsError::WouldBlock)
+        if !self.is_ptm {
+            self.check_job_control(Signo::SIGTTIN)?;
         }
+        self.ldisc.lock().read(buf).map_err(VfsError::from)
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {

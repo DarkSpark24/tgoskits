@@ -84,6 +84,22 @@ impl ProcessGroup {
         self.processes.lock().has_attached_process()
     }
 
+    /// A live member with a parent in another group of this session can
+    /// still be brought to the foreground by that parent.
+    pub(crate) fn is_orphaned(&self) -> bool {
+        // Snapshot members before taking any parent or group mutex.
+        !self.processes().iter().any(|member| {
+            let Some(parent) = member.parent() else {
+                return false;
+            };
+            if parent.pid().get() == 1 || member.identity().live_data().is_none() {
+                return false;
+            }
+            let group = parent.group();
+            !core::ptr::eq(group.as_ref(), self) && Arc::ptr_eq(&group.session, &self.session)
+        })
+    }
+
     /// The [`Process`]es that belong to this [`ProcessGroup`].
     pub fn processes(&self) -> Vec<Arc<Process>> {
         loop {
