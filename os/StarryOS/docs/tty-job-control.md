@@ -188,3 +188,11 @@ d 代表关闭 `TOSTOP` 时的后台输出，i 和 b 分别代表忽略和阻塞
 ### 6.4 构建环境
 
 WSL 中最初只配置了 RISC-V 工具链。运行 `cargo xtask clippy --package starry-kernel` 时，第一项 AArch64 检查在 `lwprintf-rs` 的构建脚本里报错，提示无法运行 `gcc -print-sysroot`。查看该脚本的 `build_lib()` 后发现，它实际执行的命令带有目标架构前缀。根据仓库的 [容器配置](../../../container/Dockerfile) 补齐 AArch64、x86_64 和 LoongArch64 的 musl 交叉编译器，分别用 `-dumpmachine` 确认目标后重新运行。工具链安装在本地用户目录，保留仓库原来的依赖版本。
+
+最终 `cargo xtask clippy --package starry-kernel` 检查了 AArch64、LoongArch64、RISC-V 和 x86_64 的 84 种组合，耗时 32 分 50 秒，84 项通过，失败和跳过均为 0。使用 `cargo fmt -p starry-kernel` 后，又用仓库指定的 Rust 2024 夜间工具链逐个检查了修改过的 Rust 文件。
+
+## 7. 实验结论
+
+终端现在能按作业所在的进程组决定是否允许读写。实验中最能说明效果的是恢复动作。父进程在作业停止时检查主端，确认没有多余输出，再把终端交给子进程并恢复它。子进程随后读回原来的整行输入，写操作也只输出了一次。这样就把信号编号、作业状态和终端内容三个结果连在了一起。
+
+运行验证覆盖 WSL Linux 和 RISC-V QEMU 上的伪终端。其他三种架构完成了静态检查。进程组投递已通过两个进程验证，单个多线程进程内所有线程同步停止仍受现有 `do_job_stop()` 的限制。并发切组测试覆盖读取和查询，跨多个缓冲区的大写入在中途切换前台组的行为还需单独验证。
