@@ -168,3 +168,23 @@ d 代表关闭 `TOSTOP` 时的后台输出，i 和 b 分别代表忽略和阻塞
 ### 6.2 向量读写
 
 回看系统调用分发时，发现 [preadv2 和 pwritev2](https://github.com/torvalds/linux/blob/v6.12/fs/read_write.c#L1195-L1225) 在偏移量为 -1 时也会使用当前文件位置。把这两个入口加进原来的信号捕获阶段，继续使用相同的终端和进程组。Linux 上两个调用都返回了 `EINTR`，信号编号分别为 21 和 22。
+
+补充两项向量调用以后，提交 `a8b71b4d20` 在 RISC-V 上再次通过。日志里的 `preadv2` 和 `pwritev2` 返回值、信号编号都与 Linux 一致，切组阶段完成了 5126 次读取和 8000 次切换。
+
+### 6.3 相关回归
+
+将第 5.2 节命令中的用例名换成表中的名称即可分别运行。定向入口一次选择一个子用例，因此这轮共启动了 5 次 QEMU。每次都确认了运行器选中目标程序，汇总为 1 项通过、0 项失败，外层命令退出状态为 0。
+
+| 用例 | 观察内容 | RISC-V QEMU |
+| --- | --- | --- |
+| `test-tty-foreground-read` | 后台访问、组信号、恢复、孤儿组和并发切组 | 通过 |
+| `bugfix-bug-tty-sigint` | Ctrl+C 和 Ctrl+Z 仍向前台组发送 SIGINT 和 SIGTSTP | 通过 |
+| `test-tty-termios-transaction` | 终端属性更新 | 通过 |
+| `bugfix-tty-pgrp-namespace` | 在调用方 PID 命名空间里解析前台组 | 通过 |
+| `bugfix-tty-open-controlling-terminal` | 打开终端时取得控制关系 | 通过 |
+
+这组实验区分了两种信号来源。键盘控制字符发给终端的前台组，违规访问发给调用者自己的后台组。两种情况共用进程组投递机制，目标组的选择不同。
+
+### 6.4 构建环境
+
+WSL 中最初只配置了 RISC-V 工具链。运行 `cargo xtask clippy --package starry-kernel` 时，第一项 AArch64 检查在 `lwprintf-rs` 的构建脚本里报错，提示无法运行 `gcc -print-sysroot`。查看该脚本的 `build_lib()` 后发现，它实际执行的命令带有目标架构前缀。根据仓库的 [容器配置](../../../container/Dockerfile) 补齐 AArch64、x86_64 和 LoongArch64 的 musl 交叉编译器，分别用 `-dumpmachine` 确认目标后重新运行。工具链安装在本地用户目录，保留仓库原来的依赖版本。
