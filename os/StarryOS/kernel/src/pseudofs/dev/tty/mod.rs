@@ -298,6 +298,9 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
             self.writer.write(buf);
         } else {
             let term = self.terminal.load_termios();
+            if term.has_lflag(linux_raw_sys::general::TOSTOP) {
+                self.check_job_control(Signo::SIGTTOU)?;
+            }
             write_output_bytes(&self.writer, term.as_ref(), buf);
         }
         Ok(buf.len())
