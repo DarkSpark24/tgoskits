@@ -238,11 +238,33 @@ d 代表关闭 `TOSTOP` 时的后台输出，i 和 b 分别代表忽略和阻塞
 
 这组实验区分了两种信号来源。键盘控制字符发给终端的前台组，违规访问发给调用者自己的后台组。两种情况共用进程组投递机制，目标组的选择不同。
 
-### 6.4 构建环境
+### 6.4 准备根文件系统时找不到开发包
 
-WSL 中最初只配置了 RISC-V 工具链。运行 `cargo xtask clippy --package starry-kernel` 时，第一项 AArch64 检查在 `lwprintf-rs` 的构建脚本里报错，提示无法运行 `gcc -print-sysroot`。查看该脚本的 `build_lib()` 后发现，它实际执行的命令带有目标架构前缀。根据仓库的 [容器配置](../../../container/Dockerfile) 补齐 AArch64、x86_64 和 LoongArch64 的 musl 交叉编译器，分别用 `-dumpmachine` 确认目标后重新运行。工具链安装在本地用户目录，保留仓库原来的依赖版本。
+第一次准备 RISC-V 根文件系统，构建停在 `libudev-sys` 的 `build.rs`。日志里同时出现了 `basename: missing operand` 和 `No package 'libudev' found`。我先找到了真正返回失败的命令 `pkg-config --libs --cflags libudev`。它需要从 `libudev.pc` 读出头文件和库的位置，当时日志显示 `PKG_CONFIG_PATH` 没有设置。
 
-最终 `cargo xtask clippy --package starry-kernel` 检查了 AArch64、LoongArch64、RISC-V 和 x86_64 的 84 种组合，耗时 32 分 50 秒，84 项通过，失败和跳过均为 0。使用 `cargo fmt -p starry-kernel` 后，又用仓库指定的 Rust 2024 夜间工具链逐个检查了修改过的 Rust 文件。
+这一步编译的是要在 WSL 里运行的 `tg-xtask`，所以我检查的是宿主机的 x86_64 开发包。把 `libudev-dev` 解到用户目录后，我把 `libudev.pc` 中的路径改到本地安装目录，在本机的 Cargo 配置里指定 `/usr/bin/pkg-config`，并将 `PKG_CONFIG_PATH` 指向存放这个文件的目录。再查一次，输出里有了 `-I`、`-L` 和 `-ludev`。第二次构建通过了 `libudev-sys`，一直走到了链接 `tg-xtask` 的阶段。
+
+### 6.5 开发包已找到，链接仍然失败
+
+第二次报错变成了 `rust-lld: error: unable to find library -ludev`。上一轮已经能查到路径，这次我顺着 `-L` 指向的目录去找具体文件。开发包里的 `libudev.so` 是一条相对符号链接，指向同目录的 `libudev.so.1`。本机的运行库放在系统目录里，单独解压出来的开发包目录里缺少这个目标。
+
+我在本地库目录里补上 `libudev.so.1`，让它指向宿主机已有的 `/usr/lib/x86_64-linux-gnu/libudev.so.1`。这样链接器从 `libudev.so` 就能一路找到实际文件。第三次构建成功生成了宿主工具，日志最后出现 `rootfs ready`，生成的 `rootfs-riscv64-alpine.img` 随后用于 QEMU 测试。两次报错都提到了同一个库，第一次要检查包描述文件，第二次则要沿着链接器拿到的路径检查文件本身。
+
+### 6.6 WSL 中断后的内存控制
+
+开发期间 WSL 曾经崩溃。重启后我先把编译阶段和运行阶段分开看。QEMU 配置里的 512 MiB 只分给客户机，宿主机还要运行 Cargo、编译器和链接器。现有日志还不足以确定崩溃原因，我先从能直接测量的构建进程内存入手。
+
+这台 WSL 总内存约 7.4 GiB。我把日常调试范围缩到一个 RISC-V StarryOS 用例，保留构建缓存，设置 `CARGO_BUILD_JOBS=1` 并关闭 release 的链接时优化。接着用第 5.2 节的 `systemd-run` 命令把编译和运行放进同一个控制组，内存达到 2500 MiB 时开始回收，硬上限设为 3 GiB，组内禁用交换空间。这样即使某个编译步骤单独占用较多内存，它也受同一上限约束。
+
+我把原版用例的内存采样和运行日志按时间对齐。这轮控制组记录的峰值约为 2.45 GiB，测试完成了 4696 次读取和 8000 次切组。后续五个用例逐个运行，等最后一个退出后再跑完整的静态检查。
+
+### 6.7 RISC-V 测试通过后跨架构检查失败
+
+第一次执行 `cargo xtask clippy --package starry-kernel`，运行了 3 分 34 秒就停了。日志末尾写着 `gcc -print-sysroot` 执行失败，系统错误为 `NotFound`。同一台机器刚跑过 RISC-V 测试，宿主机的 GCC 也能编译 Linux 对照程序。我回到失败摘要看目标，第一项其实是 `aarch64-unknown-none-softfloat`，还有 83 项没有执行。
+
+我打开 `lwprintf-rs` 的 `build.rs`，从报错的第 73 行往回找。`get_sys_root()` 的报错文本把命令固定写成了 `gcc`，实际执行的是传给 `Command::new()` 的参数。上层 `build_lib()` 读取 `CARGO_CFG_TARGET_ARCH`，为裸机目标拼出 `<架构>-linux-musl-gcc`。这次缺的是 `aarch64-linux-musl-gcc`，原先装好的 RISC-V 编译器只能覆盖其中一种目标。
+
+我按照仓库的[容器配置](../../../container/Dockerfile)补齐了 AArch64、LoongArch64 和 x86_64 的 musl 交叉编译器，放在本地用户目录。逐个运行 `-dumpmachine`，确认四个编译器返回的架构与文件名前缀一致，再用原命令重新检查。最终四种架构共 84 项全部通过，失败和跳过均为 0，耗时 32 分 50 秒。格式检查也已完成，先运行 `cargo fmt -p starry-kernel`，再用仓库指定的夜间工具链逐个检查修改过的 Rust 文件。
 
 ## 7. 实验结论
 
