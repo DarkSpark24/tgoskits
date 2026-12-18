@@ -167,10 +167,18 @@ static void background_io(int tty)
     CHECK_ERR(syscall(SYS_readv, tty, &iov, 1), EINTR, "a caught signal interrupts readv");
     CHECK_RET(caught, SIGTTIN, "readv delivers SIGTTIN");
     caught = 0;
+    CHECK_ERR(syscall(SYS_preadv2, tty, &iov, 1, -1L, -1L, 0), EINTR,
+              "preadv2 at the current position follows readv");
+    CHECK_RET(caught, SIGTTIN, "preadv2 delivers SIGTTIN");
+    caught = 0;
     iov.iov_base = (void *)"x";
     iov.iov_len = 1;
     CHECK_ERR(syscall(SYS_writev, tty, &iov, 1), EINTR, "a caught signal interrupts writev");
     CHECK_RET(caught, SIGTTOU, "writev delivers SIGTTOU");
+    caught = 0;
+    CHECK_ERR(syscall(SYS_pwritev2, tty, &iov, 1, -1L, -1L, 0), EINTR,
+              "pwritev2 at the current position follows writev");
+    CHECK_RET(caught, SIGTTOU, "pwritev2 delivers SIGTTOU");
     close(done[1]);
     int status;
     CHECK(peer > 0 && waitpid(peer, &status, 0) == peer && WIFEXITED(status) &&
@@ -338,7 +346,11 @@ static void session_with_terminal(void)
         _exit(__fail > failed_before);
     }
     int status = 0;
-    CHECK_RET(waitpid(member, &status, 0), member, "the member runs to the end");
+    CHECK_RET(waitpid(member, &status, WUNTRACED), member, "the member runs to the end");
+    if (WIFSTOPPED(status)) {
+        kill(member, SIGKILL);
+        waitpid(member, NULL, 0);
+    }
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "the member's checks all passed");
     expect_output("dibz");
     signal(SIGTTOU, SIG_IGN);
