@@ -20,7 +20,10 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 #define PTS_DIR "/tmp/tty-fg-read-pts"
@@ -64,7 +67,7 @@ static int open_private_master(const char *mountpoint, char *slave, size_t len)
     return fd;
 }
 
-/* Linux refuses a background read with EIO once SIGTTIN is ignored. */
+/* The group can change between poll and read on an empty terminal. */
 static int read_refused(int err)
 {
     return err == EIO || err == EAGAIN;
@@ -114,6 +117,49 @@ static void read_line(int tty, const char *line, const char *msg)
     CHECK(strcmp(buf, line) == 0, "the line arrives unchanged");
 }
 
+static volatile sig_atomic_t caught;
+
+static void record_signal(int signo)
+{
+    caught = signo;
+}
+
+static void background_io(int tty)
+{
+    char buf[16];
+    struct iovec iov = {.iov_base = buf, .iov_len = sizeof(buf)};
+    CHECK_ERR(syscall(SYS_read, tty, buf, sizeof(buf)), EIO, "ignored SIGTTIN refuses a read");
+    CHECK_RET(syscall(SYS_write, tty, "i", 1), 1, "ignored SIGTTOU allows a write");
+
+    struct sigaction action = {.sa_handler = record_signal};
+    sigemptyset(&action.sa_mask);
+    CHECK_RET(sigaction(SIGTTIN, &action, NULL), 0, "catch SIGTTIN without SA_RESTART");
+    CHECK_RET(sigaction(SIGTTOU, &action, NULL), 0, "catch SIGTTOU without SA_RESTART");
+    sigset_t mask, pending;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGTTIN);
+    sigaddset(&mask, SIGTTOU);
+    CHECK_RET(sigprocmask(SIG_BLOCK, &mask, NULL), 0, "block both job control signals");
+    CHECK_ERR(syscall(SYS_readv, tty, &iov, 1), EIO, "blocked SIGTTIN refuses readv");
+    CHECK_RET(syscall(SYS_write, tty, "b", 1), 1, "blocked SIGTTOU allows a write");
+    CHECK_RET(sigpending(&pending), 0, "inspect pending signals");
+    CHECK(!sigismember(&pending, SIGTTIN) && !sigismember(&pending, SIGTTOU),
+          "blocked operations did not queue a signal");
+    CHECK_RET(sigprocmask(SIG_UNBLOCK, &mask, NULL), 0, "unblock job control signals");
+
+    struct pollfd pfd = {.fd = tty, .events = POLLIN | POLLOUT};
+    CHECK(poll(&pfd, 1, 0) >= 0 && caught == 0, "poll does not signal the group");
+    CHECK_ERR(syscall(SYS_readv, tty, &iov, 1), EINTR, "a caught signal interrupts readv");
+    CHECK_RET(caught, SIGTTIN, "readv delivers SIGTTIN");
+    caught = 0;
+    iov.iov_base = (void *)"x";
+    iov.iov_len = 1;
+    CHECK_ERR(syscall(SYS_writev, tty, &iov, 1), EINTR, "a caught signal interrupts writev");
+    CHECK_RET(caught, SIGTTOU, "writev delivers SIGTTOU");
+    signal(SIGTTIN, SIG_IGN);
+    signal(SIGTTOU, SIG_IGN);
+}
+
 static void member_reads_terminal(void)
 {
     signal(SIGTTIN, SIG_IGN);
@@ -127,10 +173,7 @@ static void member_reads_terminal(void)
 
     CHECK_RET(setpgid(0, 0), 0, "the member moves to a group of its own");
     type_line("b\n");
-    char buf[16];
-    errno = 0;
-    ssize_t n = read(tty, buf, sizeof(buf));
-    CHECK(n < 0 && read_refused(errno), "a background group is refused the read");
+    background_io(tty);
     CHECK_RET(setpgid(0, foreground_pgid), 0, "the member returns to the foreground group");
     read_line(tty, "b\n", "the refused line is still there for the foreground group");
 
@@ -167,6 +210,11 @@ static void session_with_terminal(void)
     CHECK(tty >= 0, "open the slave");
     CHECK_RET(ioctl(tty, TIOCSCTTY, 0), 0, "make it the controlling terminal");
     foreground_pgid = getpgrp();
+    struct termios term;
+    CHECK_RET(tcgetattr(tty, &term), 0, "read terminal settings");
+    term.c_lflag &= ~ECHO;
+    term.c_lflag |= TOSTOP;
+    CHECK_RET(tcsetattr(tty, TCSANOW, &term), 0, "enable TOSTOP and disable echo");
 
     fflush(stdout);
     int failed_before = __fail;
