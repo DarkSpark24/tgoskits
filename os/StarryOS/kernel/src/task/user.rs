@@ -12,8 +12,8 @@ use syscalls::Sysno;
 #[cfg(target_arch = "loongarch64")]
 use super::unaligned::{UnalignedEmulationResult, emulate_user_unaligned};
 use super::{
-    FutexContext, SignalCheckOutcome, SyscallRestartInfo, SyscallTraceState, Thread, TidNumber, check_signals,
-    check_signals_with_outcome, current_user_task, ptrace_stop_current,
+    FutexContext, SignalCheckOutcome, SyscallRestartInfo, SyscallTraceState, Thread, TidNumber,
+    check_signals, check_signals_with_outcome, current_user_task, ptrace_stop_current,
     ptrace_syscall_stop_current, raise_signal_fatal, wait_existing_ptrace_stop_current,
 };
 use crate::{
@@ -232,7 +232,7 @@ pub fn new_user_task(
                 } else {
                     None
                 };
-                // The first user handler decides whether to restart a wait.
+                // The first user handler decides whether to restart the call.
                 // Kernel-only processing preserves that internal restart
                 // class; other syscall classes retain their existing policy.
                 let mut pending_restart = restart.as_ref();
@@ -281,8 +281,7 @@ pub fn new_user_task(
                             SignalCheckOutcome::HandledInKernel => {
                                 // Keep the temporary mask until a handler owns
                                 // restoration or no deliverable signals remain.
-                                // Only the wait-family internal restart class
-                                // changes its kernel-only signal policy here.
+                                // Preserve ERESTARTSYS across a job stop.
                                 if pending_restart.is_some_and(|info| !info.without_handler) {
                                     pending_restart = None;
                                 }

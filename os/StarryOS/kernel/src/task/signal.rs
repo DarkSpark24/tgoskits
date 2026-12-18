@@ -387,7 +387,7 @@ pub(crate) fn check_signals_with_outcome(
         restore_blocked,
         |uctx, _sig, restartable| {
             // Apply the SA_RESTART decision once per interrupted syscall.
-            // Wait-family restart decisions survive kernel-only stop/continue
+            // ERESTARTSYS decisions survive kernel-only stop/continue
             // processing until a user handler decides their disposition. The
             // saved PC check prevents applying the adjustment twice.
             if let Some(info) = restart_info

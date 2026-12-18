@@ -33,7 +33,7 @@ use crate::{
 pub(crate) enum SyscallRestart {
     /// Apply the syscall-number policy when the result is EINTR.
     Allowed,
-    /// A wait-family ERESTARTSYS result, including when no handler remains.
+    /// An ERESTARTSYS result, including when no handler remains.
     RestartableInterruption,
     /// Preserve EINTR even when the delivered handler requests SA_RESTART.
     Suppressed,
@@ -1571,17 +1571,25 @@ pub fn handle_syscall(
         }
     };
     debug!("Syscall {sysno} return {result:?}");
-    let restart = if matches!(&result, Err(StarryError::InterruptedNoRestart)) {
-        SyscallRestart::Suppressed
-    } else if matches!(&result, Err(StarryError::Interrupted))
-        && matches!(sysno, Sysno::wait4 | Sysno::waitid)
-    {
-        // Linux do_wait() returns ERESTARTSYS. Other interrupted operations
-        // may need restart-block state (for example a saved sleep deadline),
-        // so do not infer the no-handler policy from EINTR alone.
-        SyscallRestart::RestartableInterruption
-    } else {
-        SyscallRestart::Allowed
+    let restart = match (&result, sysno) {
+        (Err(StarryError::InterruptedNoRestart), _) => SyscallRestart::Suppressed,
+        (Err(StarryError::Interrupted), Sysno::wait4 | Sysno::waitid) => {
+            SyscallRestart::RestartableInterruption
+        }
+        // Preserve ERESTARTSYS for job stops, without restarting unrelated EINTRs.
+        (Err(StarryError::IoDomain(ax_io::IoError::Interrupted)), op) => {
+            let pending = thread.signal().pending();
+            match op {
+                Sysno::read | Sysno::readv | Sysno::preadv2 if pending.has(Signo::SIGTTIN) => {
+                    SyscallRestart::RestartableInterruption
+                }
+                Sysno::write | Sysno::writev | Sysno::pwritev2 if pending.has(Signo::SIGTTOU) => {
+                    SyscallRestart::RestartableInterruption
+                }
+                _ => SyscallRestart::Allowed,
+            }
+        }
+        _ => SyscallRestart::Allowed,
     };
     let new_retval = result.unwrap_or_else(|err| -err.linux_errno().into_raw() as _) as _;
 

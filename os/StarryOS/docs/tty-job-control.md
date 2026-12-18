@@ -89,3 +89,25 @@ flowchart LR
 `TCSETS` 已经能保存本地标志，`TCGETS` 也能读回。旧内核的测试里，标志已设置，`writev()` 依然写出了字符。顺着 `write_at()` 往下看，原来取得终端配置后只用它处理输出格式。
 
 现在 `write_at()` 从同一份配置里检查 `TOSTOP`，开启时在 `write_output_bytes()` 前调用 `check_job_control(SIGTTOU)`。主端写入仍然模拟键盘输入。最容易写错的是忽略信号时的分支，读要返回 `EIO`，写却要放行。测试里让后台孤儿组先正常尝试写入，再忽略 `SIGTTOU` 写字符 o，主端应当只收到 o。
+
+### 4.3 作业调回前台
+
+发出信号后，设备层要把当前读写交还给信号处理路径。如果直接让用户程序看到 `EINTR`，默认停止的作业恢复后就得自己再调用一次。对照 Linux v6.12 的 [RISC-V 信号返回路径](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/kernel/signal.c#L420-L458)，默认停止后应重试，有用户处理函数时则要看 `SA_RESTART`。
+
+排查时从 [handle_syscall()](../kernel/src/syscall/mod.rs) 往回找，发现等待子进程时已经用到了 `RestartableInterruption`。但终端读写经过文件层时，`VfsError::Interrupted` 会转换成 `IoError::Interrupted`。因此要在读写返回这个错误时核对对应的待处理信号。已成功传输字节的返回值保留原样。现有的 [用户态返回循环](../kernel/src/task/user.rs) 会在停止期间保留重启信息，用户处理函数仍按自己的设定决定是否重启。
+
+```mermaid
+sequenceDiagram
+    participant P as 父进程
+    participant J as 后台作业
+    participant K as 内核
+    J->>K: read 或 write
+    K->>J: 向作业所在组投递停止信号
+    K-->>P: waitpid 报告停止原因
+    P->>K: tcsetpgrp 交出终端
+    P->>K: SIGCONT
+    J->>K: 重试原来的系统调用
+    K-->>J: 返回实际读写长度
+```
+
+父进程要先交出终端再恢复作业。顺序颠倒时，子进程可能在后台重新发起同一次读写，接着再次停止。测试用 `WUNTRACED` 等待恢复后的结果，能区分再次停止和正常退出。
