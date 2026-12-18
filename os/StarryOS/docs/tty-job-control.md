@@ -111,3 +111,36 @@ sequenceDiagram
 ```
 
 父进程要先交出终端再恢复作业。顺序颠倒时，子进程可能在后台重新发起同一次读写，接着再次停止。测试用 `WUNTRACED` 等待恢复后的结果，能区分再次停止和正常退出。
+
+## 5. 复现实验
+
+用同一份 C 程序做两次对照。Linux 宿主机提供实际运行结果，Linux v6.12 源码用来解释检查顺序。StarryOS 使用仓库固定的 Rust 工具链和 RISC-V QEMU 配置，客户机分配 512 MiB 内存、4 个虚拟 CPU。
+
+### 5.1 宿主机
+
+在仓库根目录编译，保留原有的多线程切组测试。这里使用的宿主内核为 WSL2 的 Linux 6.6.87.2，运行时需要允许创建用户、挂载和 PID 命名空间。
+
+```bash
+mkdir -p target/oslab
+gcc -Wall -Wextra -Werror -pthread -Itest-suit/starryos/common/include \
+  test-suit/starryos/qemu/standard/system/devices/test-tty-foreground-read/src/main.c \
+  -o target/oslab/linux-job
+timeout 30 unshare --user --map-user=0 --map-group=5 --mount --pid --fork --mount-proc \
+  sh -ec 'mount -t tmpfs tmpfs /tmp; exec target/oslab/linux-job'
+```
+
+程序最外层的统计只计算主进程的检查。子进程通过退出状态逐层报告成败，查看每一项的输出可以分清是组信号、停止原因还是最终字节内容出了问题。
+
+### 5.2 StarryOS
+
+在提交 `7607bf43aa` 上运行可以复现旧内核的失败。切换到课程分支最新提交后，执行相同命令。这里使用 `systemd-run` 控制整个编译和运行进程树的内存。WSL 里可用内存超过 4 GiB 时再启动，每次只跑一个用例。
+
+```bash
+export CARGO_BUILD_JOBS=1 CARGO_PROFILE_RELEASE_LTO=off
+export TGOS_IMAGE_DOWNLOAD_DIR="$PWD/target/axbuild/images"
+systemd-run --user --scope --expand-environment=no \
+  -p MemoryHigh=2500M -p MemoryMax=3G -p MemorySwapMax=0 \
+  cargo xtask starry test qemu --arch riscv64 -c qemu/system/test-tty-foreground-read
+```
+
+运行器会编译 StarryOS 和选中的测试程序。先确认日志中出现了 `test-tty-foreground-read`，再检查 `STARRY_SYSTEM_TEST_SUMMARY` 和最外层的退出状态。镜像缓存保留在仓库的 `target` 目录中。
