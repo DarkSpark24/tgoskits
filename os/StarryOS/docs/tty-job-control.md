@@ -348,11 +348,21 @@ sequenceDiagram
 
 ## 5. 复现实验
 
-用同一份 C 程序做两次对照。Linux 宿主机提供实际运行结果，Linux v6.12 源码用来解释检查顺序。StarryOS 使用仓库固定的 Rust 工具链和 RISC-V QEMU 配置，客户机分配 512 MiB 内存、4 个虚拟 CPU。
+实验分为宿主机对照、旧内核复现、修复后复测和相关回归四步。各轮都从仓库根目录运行。先选好需要比较的版本，再执行对应命令，可以避免把测试程序自身的变化算到内核修复上。
 
-### 5.1 宿主机
+| 版本 | 内核状态 | 测试内容 | 预期观察 |
+| --- | --- | --- | --- |
+| `81a9e855d8` | 原版 | 原有读和并发切组 | 原有断言通过 |
+| `9a83403a44` | 原版 | 初步增加忽略、阻塞和捕获检查 | 读写错误码和信号记录出现差异 |
+| `7607bf43aa` | 原版 | 加入同组进程、停止恢复、孤儿组和主端输出检查 | 可复现第 4 节的原版问题 |
+| `fa45c37a44` | 已修复 | 与上一行的 C 程序相同 | 同一程序通过，能进入孤儿组检查 |
+| `a8b71b4d20` | 已修复 | 增加两项向量调用及普通成员的意外停止检查 | 最终版主用例通过 |
 
-在仓库根目录编译，保留原有的多线程切组测试。这里使用的宿主内核为 WSL2 的 Linux 6.6.87.2，运行时需要允许创建用户、挂载和 PID 命名空间。
+如果只做一次修复前后对照，选 `7607bf43aa` 和 `fa45c37a44`。我用 `git diff --exit-code 7607bf43aa fa45c37a44 -- test-suit` 核对过这两个版本，测试目录没有差异。原版基础测试和最后的增强测试各有用途，单独比较这两轮的通过与否会漏掉中间的失败过程。
+
+### 5.1 宿主机对照
+
+本次宿主机为 WSL2，内核版本为 Linux 6.6.87.2。对照程序依赖用户、挂载和 PID 命名空间，以及挂载独立 devpts 的能力。编译参数与用例的 [CMakeLists.txt](../../../test-suit/starryos/qemu/standard/system/devices/test-tty-foreground-read/CMakeLists.txt) 一样，保留警告检查和多线程支持。
 
 ```bash
 mkdir -p target/oslab
@@ -363,11 +373,30 @@ timeout 30 unshare --user --map-user=0 --map-group=5 --mount --pid --fork --moun
   sh -ec 'mount -t tmpfs tmpfs /tmp; exec target/oslab/linux-job'
 ```
 
-程序最外层的统计只计算主进程的检查。子进程通过退出状态逐层报告成败，查看每一项的输出可以分清是组信号、停止原因还是最终字节内容出了问题。
+我把编译和运行分成两步检查。编译成功才能说明头文件、系统调用编号和线程依赖在当前环境可用。运行后还要看下面几处输出。
 
-### 5.2 StarryOS
+1. **环境是否准备好。** `allocate a pty from a private devpts instance` 和 `make it the controlling terminal` 应当依次通过。第一项失败时先排查第 3.1 节的挂载条件，第二项失败时再查会话身份和控制关系。
+2. **信号是否确实送达。** 在最终版程序里查找 `readv delivers SIGTTIN` 和 `writev delivers SIGTTOU`，再核对 `preadv2`、`pwritev2` 对应的编号。随后检查同组成员是否也看到这两个信号。
+3. **作业是否完成原调用。** 两次 `job stopped for the expected signal` 都应通过，后面还应各有一次 `job completed the interrupted call`。最终主端没有多余输出。
+4. **确认程序退出。** 最外层应显示 `DONE: 3 pass, 0 fail`。`timeout 30` 给宿主机测试设置了 30 秒期限。若达到期限，先看最后一条完成的检查，再判断是等待输入、管道文件尾还是子进程状态时卡住。
 
-在提交 `7607bf43aa` 上运行可以复现旧内核的失败。切换到课程分支最新提交后，执行相同命令。这里使用 `systemd-run` 控制整个编译和运行进程树的内存。WSL 里可用内存超过 4 GiB 时再启动，每次只跑一个用例。
+### 5.2 StarryOS 定向测试
+
+StarryOS 使用仓库的 [Rust 工具链配置](../../../rust-toolchain.toml)，本次版本为 `nightly-2026-11-13`。目标是 `riscv64gc-unknown-none-elf`，测试程序使用 RISC-V musl 交叉编译器。[QEMU 配置](../../../test-suit/starryos/qemu/standard/system/qemu-riscv64.toml)使用 512 MiB 客户机内存和 4 个虚拟 CPU。WSL 里的构建和运行还需要单独限制内存。
+
+1. **检查可用资源。** 本机采用可用内存至少 4 GiB 才启动的做法。确认上一轮编译或 QEMU 已经退出，避免多个进程组同时占用各自的内存额度。
+2. **准备镜像。** 首次运行需要 RISC-V 根文件系统。下面的命令把下载目录放到仓库的 `target` 下。已有可用镜像时，后续运行可以复用。
+3. **检查生成结果。** 日志末尾应出现 `rootfs ready`，并指向 `target/axbuild/rootfs/rootfs-riscv64-alpine.img`。若构建停在宿主依赖或链接阶段，可对照第 6.4、6.5 节。
+
+```bash
+export CARGO_BUILD_JOBS=1 CARGO_PROFILE_RELEASE_LTO=off
+export TGOS_IMAGE_DOWNLOAD_DIR="$PWD/target/axbuild/images"
+systemd-run --user --scope --expand-environment=no \
+  -p MemoryHigh=2500M -p MemoryMax=3G -p MemorySwapMax=0 \
+  cargo xtask starry rootfs --arch riscv64
+```
+
+镜像准备好以后执行主用例。这里保留完整的环境变量设置，方便换到另一个终端时单独执行。`-c` 后面的路径指定需要运行的系统测试，日常调试只构建和运行这个目标所需的内容。
 
 ```bash
 export CARGO_BUILD_JOBS=1 CARGO_PROFILE_RELEASE_LTO=off
@@ -377,47 +406,129 @@ systemd-run --user --scope --expand-environment=no \
   cargo xtask starry test qemu --arch riscv64 -c qemu/system/test-tty-foreground-read
 ```
 
-运行器会编译 StarryOS 和选中的测试程序。先确认日志中出现了 `test-tty-foreground-read`，再检查 `STARRY_SYSTEM_TEST_SUMMARY` 和最外层的退出状态。镜像缓存保留在仓库的 `target` 目录中。
+运行过程中先看 `STARRY_SYSTEM_TEST_BEGIN` 后面的程序路径。只有选中了 `/usr/bin/starry-test-suit/test-tty-foreground-read`，后面的通过或失败才属于本次主用例。再检查程序输出、`STARRY_SYSTEM_TEST_SUMMARY` 和外层命令退出状态。
 
-## 6. 验证记录
+### 5.3 核对运行日志
 
-将同一个测试程序分别放到旧内核和修改后的内核上运行。两次执行都使用 `qemu/system/test-tty-foreground-read`。这里只看每一项可重复观察的结果，读取次数用来确认线程确实参与了并发切组。
+开发时我把命令输出保存在本机 `target/oslab/` 目录中。下表的文件名用于区分当时的实验记录，重新运行时可以在命令末尾加上 `>目标文件 2>&1` 保存一份新的日志。每次都使用独立文件，便于把失败和通过的同一条断言放在一起比较。
 
-### 6.1 修复前后
-
-测试提交 `7607bf43aa` 的旧内核执行了 4779 次读取、8000 次切组，运行器报告 1 项失败。内核提交 `fa45c37a44` 使用相同的测试源码，执行了 5121 次读取、8000 次切组，运行器报告 1 项通过、0 项失败。
-
-| 观察点 | 旧内核 | 修改后的内核和 Linux |
+| 本地日志名 | 对应阶段 | 应优先核对的内容 |
 | --- | --- | --- |
-| 忽略或阻塞 SIGTTIN | EAGAIN | EIO，原输入仍然可读 |
-| 捕获 SIGTTIN 或 SIGTTOU | 信号编号保持为 0 | 分别为 21 和 22，调用返回 EINTR |
-| 同组进程的待处理信号 | 缺少两个信号 | 两个信号都在 |
-| 主端收到的输出 | 5 字节，多了 x | 4 字节，依次是 d、i、b、z |
-| 脱离原会话后读从端 | EAGAIN | 得到原来的 2 字节 |
-| 默认处置 | 父进程观察不到两次停止 | 两次停止原因都正确，恢复后读 2 字节、写 1 字节 |
-| 终端交给子进程后的孤儿组 | 子进程未停止，无法进入这个阶段 | 读写均为 EIO，忽略 SIGTTOU 时允许写入 |
+| `linux-tty-foreground-read.log`、`test-tty-foreground-read.log` | 原版程序 | 两边都能读回输入，并发切组完成 |
+| `red.log` | 第一次增强测试 | 错误码 11、信号记录为 0、写入返回 1 |
+| `red-full.log` | 完整复现 | 同组成员、输出长度、脱离会话后的读取和等待状态 |
+| `green.log` | 同一份测试源码复测 | 之前失败的断言、孤儿组检查、恢复后的原始调用 |
+| `linux-job.log`、`reg-test-tty-foreground-read.log` | 最终版对照 | 两项新增向量调用、组信号、停止恢复和切组结果 |
+| `reg-其他用例名.log` | 另外四项回归 | 实际选中的程序路径、客户机汇总和外层结果 |
+| `clippy-first.log`、`clippy.log` | 静态检查 | 首个失败的目标和最后完成的检查总数 |
 
-d 代表关闭 `TOSTOP` 时的后台输出，i 和 b 分别代表忽略和阻塞信号时的输出，z 代表脱离会话后的输出。检查完整内容能发现错误放行和重复写入。
+例如比较完整复现和首次修复后的日志时，我会先提取错误码、信号、主端输出和恢复记录，再回到原文件确认前后顺序。以下命令只读本机已有的文本日志。
 
-### 6.2 向量读写
+```bash
+grep -aE 'ignored SIGTTIN|blocked SIGTTIN|delivers SIGTT|both signals reached|exact output length|job stopped|orphan |resume the original|STARRY_SYSTEM_TEST_SUMMARY' \
+  target/oslab/red-full.log target/oslab/green.log
+```
 
-回看系统调用分发时，发现 [preadv2 和 pwritev2](https://github.com/torvalds/linux/blob/v6.12/fs/read_write.c#L1195-L1225) 在偏移量为 -1 时也会使用当前文件位置。把这两个入口加进原来的信号捕获阶段，继续使用相同的终端和进程组。Linux 上两个调用都返回了 `EINTR`，信号编号分别为 21 和 22。
+遇到 `STARRY_SYSTEM_TEST_FAILED` 时，要向前找首条失败的检查。比如旧版日志最后还有 `starry-autorun failed to start`，但在此之前目标程序已经打印了多项断言并以状态 1 退出。按时间顺序看，启动服务的报错是测试失败向外传递的结果。
 
-补充两项向量调用以后，提交 `a8b71b4d20` 在 RISC-V 上再次通过。日志里的 `preadv2` 和 `pwritev2` 返回值、信号编号都与 Linux 一致，切组阶段完成了 5126 次读取和 8000 次切换。
+### 5.4 静态检查与格式检查
+
+内核改到了通用的 TTY 和系统调用分发代码，需要检查其他目标能否编译这段代码。这里让项目任务工具只展开 `starry-kernel` 的检查组合。它会依次处理不同架构，和单次 RISC-V 运行测试重叠时会增加宿主机的内存压力。
+
+```bash
+export CARGO_BUILD_JOBS=1 CARGO_PROFILE_RELEASE_LTO=off
+systemd-run --user --scope --expand-environment=no \
+  -p MemoryHigh=2500M -p MemoryMax=3G -p MemorySwapMax=0 \
+  cargo xtask clippy --package starry-kernel
+```
+
+我检查了任务开头的包名、每个目标的完成行和末尾的汇总。开发阶段编辑 Rust 文件后执行了 `cargo fmt -p starry-kernel`，随后单独核对修改文件的格式。复查提交时可以用下面的只读命令核对这五个文件，最后一项检查整个课程分支相对基准的空白差异。
+
+```bash
+rustfmt --edition 2024 --check --config skip_children=true \
+  os/StarryOS/kernel/src/pseudofs/dev/tty/mod.rs \
+  os/StarryOS/kernel/src/task/process/group.rs \
+  os/StarryOS/kernel/src/syscall/mod.rs \
+  os/StarryOS/kernel/src/task/signal.rs \
+  os/StarryOS/kernel/src/task/user.rs
+git diff --check 81a9e855d8 HEAD
+```
+
+格式检查只涉及源码排版。是否发给了正确的进程组、暂停时有没有提前输出、恢复后是否完成了同一次调用，仍要看第 6 节记录的运行结果。
+
+## 6. 验证记录与环境排查
+
+实验的主判断来自同一份增强测试在修复前后的不同结果。Linux 对照用于解释预期，原版用例和相关回归用于检查原有行为。下文把用例内部的断言、客户机运行器的汇总和宿主机的静态检查分别记录。
+
+### 6.1 修复前后对照
+
+先把各轮执行放在一起看。表里的读取次数来自程序打印的 `reads`，切组阶段每轮都按 8000 次组设置运行。这里记录次数是为了核对并发阶段有实际活动。
+
+| 实验阶段 | 运行环境 | 读取次数 | 结果 |
+| --- | --- | ---: | --- |
+| 原版用例 | WSL Linux | 2726 | 通过 |
+| 原版用例 | StarryOS 原版 | 4696 | 通过 |
+| 初步增加信号断言 | StarryOS 原版 | 4844 | 失败 |
+| `7607bf43aa` 完整复现 | StarryOS 原版 | 4779 | 1 项失败 |
+| `fa45c37a44` 相同测试 | StarryOS 修复后 | 5121 | 1 项通过 |
+| 最终版用例 | WSL Linux | 3487 | 通过 |
+| `a8b71b4d20` 最终版用例 | StarryOS 修复后 | 5126 | 1 项通过 |
+
+为了确认修复的是原先暴露的差异，我从 `red-full.log` 和 `green.log` 逐项核对了以下结果。Linux 上最终程序对应的检查也通过了。向量调用中后来增加的两个入口单独列在第 6.2 节。
+
+| 观察点 | 旧内核 | 修复后 | 判断依据 |
+| --- | --- | --- | --- |
+| 忽略 `SIGTTIN` 的 `read` | `EAGAIN` | `EIO` | 进程处置影响读结果 |
+| 阻塞 `SIGTTIN` 的 `readv` | `EAGAIN` | `EIO` | 线程掩码单独生效 |
+| 捕获 `SIGTTIN` | `EAGAIN`，编号 0 | `EINTR`，编号 21 | 读中断伴随正确信号 |
+| 捕获 `SIGTTOU` | 写入 1 字节，编号 0 | `EINTR`，编号 22 | 开启写限制后信号能够阻止输出 |
+| 同组进程的待处理集合 | 组合断言失败 | 两个信号位均置位 | 调用者以外的同组成员也收到信号 |
+| 主端收到的输出 | 期望 4，实际 5 | 正好是 `dibz` | 禁止的写入没有混进合法输出 |
+| 从后台回到前台 | 读回 `b\n` | 读回 `b\n` | 原先保留输入的行为继续成立 |
+| 脱离原会话后读取 | `EAGAIN` | 读回 `z\n` | 原描述符仍可用于普通设备访问 |
+| 默认读作业 | 没有观察到停止 | 停止原因正确，恢复后读 2 字节 | 原输入被保留 |
+| 默认写作业 | 提前写完，没有停止 | 停止原因正确，恢复后写 1 字节 | 输出时机和次数都符合要求 |
+| 交接后的孤儿组 | 未进入该阶段 | 读写均为 `EIO`，忽略 `SIGTTOU` 后能写 | 既验证孤儿组判断，也验证忽略信号的优先级 |
+
+这里保留了修复前后都能通过的 `b\n` 检查。它说明原版已经能做到后台读失败时不消耗输入。这次新增的行为主要体现在错误类型、信号投递、控制关系判断和停止恢复上。
+
+### 6.2 向量读写的补充验证
+
+回看系统调用分发时，我注意到 Linux 的 [preadv2 和 pwritev2](https://github.com/torvalds/linux/blob/v6.12/fs/read_write.c#L1195-L1225) 在偏移量为 `-1` 时使用当前文件位置。StarryOS 的 [sys_preadv2() 和 sys_pwritev2()](../kernel/src/syscall/fs/io.rs) 也有专门的 `offset == -1` 分支。这两个入口会到达普通读写路径，需要一起验证。
+
+1. **固定调用参数。** 使用一个 `iovec`，给原始系统调用的偏移量低位和高位都传 `-1L`，标志传 0。这样用例进入按当前位置读写的分支，避免把定位读写的其他限制混进来。
+2. **保持终端条件一致。** 在 `background_io()` 原来的读写检查旁增加调用，保留同一个从端、后台组、`TOSTOP` 设置和不带 `SA_RESTART` 的处理函数。每次调用之前都确保 `caught` 已清零。
+3. **同时检查两个方向。** 读方向预期 `SIGTTIN`，写方向预期 `SIGTTOU`。两种调用的错误码相同，所以还要看捕获的编号，才能发现信号方向写反的情况。
+
+最终 Linux 和 RISC-V 日志给出了相同的四组结果。表中每一项都要求调用返回 `-1`，同时满足指定的错误码和处理函数记录。
+
+| 系统调用 | Linux 的 `errno` 和 `caught` | StarryOS 的 `errno` 和 `caught` |
+| --- | --- | --- |
+| `readv` | `EINTR`，21 | `EINTR`，21 |
+| `preadv2`，偏移量 `-1` | `EINTR`，21 | `EINTR`，21 |
+| `writev` | `EINTR`，22 | `EINTR`，22 |
+| `pwritev2`，偏移量 `-1` | `EINTR`，22 | `EINTR`，22 |
+
+这四项覆盖的是捕获信号后的返回值。默认停止后自动重试的用例使用普通 `read` 和 `write`。要单独证明每种向量入口在默认处置下也能恢复，可以按第 7.3 节的办法再做一次交接测试。
 
 ### 6.3 相关回归
 
-将第 5.2 节命令中的用例名换成表中的名称即可分别运行。定向入口一次选择一个子用例，因此这轮共启动了 5 次 QEMU。每次都确认了运行器选中目标程序，汇总为 1 项通过、0 项失败，外层命令退出状态为 0。
+我把第 5.2 节的用例名逐个换成表中的名称。每轮只启动一个目标用例，分别检查实际程序路径、客户机汇总和外层退出状态。五次都得到 `total=1 passed=1 failed=0`，外层命令退出状态为 0。
 
-| 用例 | 观察内容 | RISC-V QEMU |
-| --- | --- | --- |
-| `test-tty-foreground-read` | 后台访问、组信号、恢复、孤儿组和并发切组 | 通过 |
-| `bugfix-bug-tty-sigint` | Ctrl+C 和 Ctrl+Z 仍向前台组发送 SIGINT 和 SIGTSTP | 通过 |
-| `test-tty-termios-transaction` | 终端属性更新 | 通过 |
-| `bugfix-tty-pgrp-namespace` | 在调用方 PID 命名空间里解析前台组 | 通过 |
-| `bugfix-tty-open-controlling-terminal` | 打开终端时取得控制关系 | 通过 |
+| RISC-V QEMU 用例 | 主要观察点 | 客户机汇总耗时 | 结果 |
+| --- | --- | ---: | --- |
+| `test-tty-foreground-read` | 后台访问、信号、恢复、孤儿组和并发切组 | 23.243 秒 | 通过 |
+| `bugfix-bug-tty-sigint` | 键盘控制字符处理 | 0.692 秒 | 通过 |
+| `test-tty-termios-transaction` | 终端属性更新和输入刷新 | 0.350 秒 | 通过 |
+| `bugfix-tty-pgrp-namespace` | 前台进程组编号的可见性 | 0.577 秒 | 通过 |
+| `bugfix-tty-open-controlling-terminal` | 打开从端时取得和保留控制关系 | 0.919 秒 | 通过 |
 
-这组实验区分了两种信号来源。键盘控制字符发给终端的前台组，违规访问发给调用者自己的后台组。两种情况共用进程组投递机制，目标组的选择不同。
+耗时取自每份日志的 `STARRY_SYSTEM_TEST_SUMMARY`，不包含宿主机编译、镜像准备和虚拟机启动的全部时间。选择另外四项回归的理由分别对应这次开发中复用的原有逻辑。
+
+- **键盘信号。** 向主端写入 `0x03` 和 `0x1a`，确认行规程仍然把它们转换成 `SIGINT` 和 `SIGTSTP`，目标为前台作业。配合新测试里的后台组信号，可以区分两种触发来源。
+- **终端配置。** 原有用例检查无效串口配置被拒绝后已发布的属性是否保留、旧接口更新时自定义波特率是否保留、并发写入期间属性更新能否完成，以及清空旧输入后新数据能否继续读取。本次写入检查依赖已有的属性发布顺序。
+- **进程组编号。** 回归中把前台组从首进程的组交给子组，再切回来。子组编号与 `getpgid()` 的结果一致，无法表示该前台组的嵌套命名空间里读到 0。这也是设备内部直接使用进程组对象的原因。
+- **控制终端归属。** 核对会话首进程能取得从端、重复取得时保留原前台组、另一会话不能接管已归属的设备，以及非首进程打开从端时不会自动取得控制关系。后台访问判断直接依赖这些绑定是否正确。
 
 ### 6.4 准备根文件系统时找不到开发包
 
